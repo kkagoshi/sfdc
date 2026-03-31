@@ -1,0 +1,15 @@
+[[ $# != 1 ]] && { echo "Usage: getcase caselist"; exit; }
+
+caselist=$1
+caseoutdir="$(pwd)/${caselist}_dir"
+echo "Run scbot-scrub -c case# > $caseoutdir/<case#>.txt"
+echo "Removing $caseoutdir"
+rm -fr $caseoutdir
+mkdir $caseoutdir
+
+cat $caselist | while read case; do
+	echo "===== $case"
+	echo "scrub-bot -c $case > $caseoutdir/${case}.txt"
+	scrub-bot -c $case > $caseoutdir/${case}.txt
+done
+#  source ~/kb-venv/bin/activate
