@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import requests
+import sys
+import os
+import argparse
+import time
+import threading
+
+# --- CONFIGURATION ---
+# Replace with your actual Red Hat Offline Token
+
+OFFLINE_TOKEN = 'eyJhbGciOiJIUzUxMiIsInR5cCIgOiAiSldUIiwia2lkIiA6ICI0NzQzYTkzMC03YmJiLTRkZGQtOTgzMS00ODcxNGRlZDc0YjUifQ.eyJpYXQiOjE3NzQ5MTAxMzYsImp0aSI6IjA0NDVjZjViLTBjNmMtNDgxYi05MDFjLThlYjMwZjQ5YjExNCIsImlzcyI6Imh0dHBzOi8vc3NvLnJlZGhhdC5jb20vYXV0aC9yZWFsbXMvcmVkaGF0LWV4dGVybmFsIiwiYXVkIjoiaHR0cHM6Ly9zc28ucmVkaGF0LmNvbS9hdXRoL3JlYWxtcy9yZWRoYXQtZXh0ZXJuYWwiLCJzdWIiOiJmOjUyOGQ3NmZmLWY3MDgtNDNlZC04Y2Q1LWZlMTZmNGZlMGNlNjpyaG4tc3VwcG9ydC1ra2Fnb3NoaSIsInR5cCI6Ik9mZmxpbmUiLCJhenAiOiJyaHNtLWFwaSIsInNpZCI6IjU5YjBkNWJlLTEzZDYtNGY4NS1iNzJhLTI2NjFmYzY2MzZiYSIsInNjb3BlIjoiYmFzaWMgcm9sZXMgd2ViLW9yaWdpbnMgY2xpZW50X3R5cGUucHJlX2tjMjUgb2ZmbGluZV9hY2Nlc3MifQ.sw-ea0Lv81FhgZXy1uOn7gF8hsldQp9lyFGOPXLoZ4QeQ4HvXzydKSiOJyfOi0ffN6wGjX4WX1HdlBmKfR9mCw'
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+DEFAULT_MODEL = "llama3.2:3b-instruct-fp16"
+# ---------------------
+
+def call_ollama_api(raw_input, model_name):
+    """
+    Calls local Ollama to redact PII while strictly preserving original text layout.
+    """
+    url = OLLAMA_URL
+
+    # Comprehensive English-only instructions for sensitive data redaction
+    system_instruction = (
+        "You are a Strict Privacy Guard Agent. Your sole mission is to redact sensitive customer information.\n"
+        "### REDACTION RULES:\n"
+        "1. IP ADDRESSES: Replace all IP addresses with [IP_ADDR].\n"
+        "2. EMAILS: Replace ALL email addresses (including those inside brackets/links) with [EMAIL].\n"
+        "3. NAMES: Replace personal names with [NAME].\n"
+        "4. PHONE NUMBERS: Replace ANY numeric string that looks like a phone number (e.g., starting with '+', containing multiple dashes, or 10+ digits) with [PHONE].\n"
+        "5. HOSTNAMES/FQDNs: Replace specific hostnames (e.g., server.example.com) with [HOSTNAME].\n"
+        "6. COMPANIES: Replace non-Red Hat company names with [COMPANY].\n"
+        "\n"
+        "### MANDATORY CONSTRAINTS:\n"
+        "- If you see a line containing 'Phone:' or 'Tel:', the content following it MUST be [PHONE].\n"
+        "- If you see '@', it MUST be [EMAIL].\n"
+        "- DO NOT explain your work. Return ONLY the redacted text.\n"
+)
+
+    payload = {
+        "model": model_name,
+        "prompt": f"{system_instruction}\n\n[INPUT TEXT]:\n{raw_input}\n\n[REDACTED OUTPUT]:",
+        "stream": False,
+        "options": {
+            "temperature": 0.0, # Ensures high fidelity to original text
+            "num_predict": 2048
+        }
+    }
+
+    # Spinner logic for visual feedback
+    stop_spinner = False
+    def spinner():
+        chars = ['[|]', '[/]', '[-]', '[\\]']
+        idx = 0
+        while not stop_spinner:
+            sys.stdout.write(f"\r[*] Redacting PII via {model_name}... {chars[idx % 4]}")
+            sys.stdout.flush()
+            time.sleep(0.1)
+            idx += 1
+        sys.stdout.write("\r" + " " * 60 + "\r")
+
+    spinner_thread = threading.Thread(target=spinner)
+    spinner_thread.start()
+
+    try:
+        response = requests.post(url, json=payload, timeout=150, proxies={"http": None, "https": None})
+        stop_spinner = True
+        spinner_thread.join()
+
+        response.raise_for_status()
+        result = response.json().get('response', 'Error: Empty response from model.')
+
+        # Adding two empty lines and a clear separator as requested
+        print("\n\n" + "="*20 + " REDACTED OUTPUT " + "="*20)
+        return result
+
+    except Exception as e:
+        stop_spinner = True
+        if spinner_thread.is_alive():
+            spinner_thread.join()
+        return f"Error connecting to Ollama: {e}"
+
+def convert_pdf_to_text(pdf_path):
+    """Extracts text using pypdf only if the flag is triggered."""
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(pdf_path)
+        return "\n".join([page.extract_text() for page in reader.pages if page.extract_text()])
+    except ImportError:
+        return "ERROR: 'pypdf' library not found. Install it with: pip install pypdf"
+    except Exception as e:
+        return f"ERROR reading PDF: {e}"
+
+def get_case_data(case_id):
+    """Fetches raw case content from Hydra API."""
+    token_url = 'https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token'
+    token_data = {"grant_type": 'refresh_token', "client_id": 'rhsm-api', "refresh_token": OFFLINE_TOKEN}
+    api_url = f'https://access.redhat.com/hydra/rest/v1/cases/{case_id}'
+
+    try:
+        token_response = requests.post(token_url, data=token_data)
+        access_token = token_response.json().get("access_token")
+        headers = {'Authorization': f'Bearer {access_token}'}
+        api_response = requests.get(api_url, headers=headers)
+        api_data = api_response.json()
+
+        # Build raw text block
+        output = [f"Summary: {api_data.get('summary', 'N/A')}", "="*50, f"Description: {api_data.get('description', 'N/A')}", "="*50]
+        for idx, comment in enumerate(api_data.get('comments', [])[::-1]):
+            output.append(f"Comment {idx}:\n{comment.get('commentBody', '')}\n" + "="*50)
+        return "\n".join(output)
+    except Exception as e:
+        print(f"Error fetching API data: {e}")
+        sys.exit(1)
+
+def print_welcome_banner(mode, model):
+    print("====================================================")
+    print("🛡️  SCRUB-BOT: AGENTIC PRIVACY GATEWAY")
+    print("====================================================")
+    print(f"Agent Logic: {model}")
+    print(f"Operation: {mode}")
+    print("----------------------------------------------------")
+
+def main():
+    parser = argparse.ArgumentParser(description="Scrub-bot: Secure AI Integration Utility")
+    parser.add_argument("-i", "--interactive", action="store_true", help="Interactive scrubbing mode")
+    parser.add_argument("-c", "--case", type=str, help="Retrieve raw case from Hydra")
+    parser.add_argument("-a", "--auto", type=str, help="Auto-fetch and scrub case data")
+    parser.add_argument("-p", "--pdf", type=str, help="Convert and scrub PDF content")
+    parser.add_argument("-m", "--model", type=str, default=DEFAULT_MODEL, help="Specify Ollama model")
+
+    args = parser.parse_args()
+
+    if args.interactive:
+        print_welcome_banner("Interactive Mode", args.model)
+        print("Paste content, then type 'EOF' or press Ctrl+D to finish.")
+        input_lines = []
+        try:
+            while True:
+                line = sys.stdin.readline()
+                if not line: break
+                if line.strip().upper() == "EOF": break
+                input_lines.append(line)
+        except KeyboardInterrupt:
+            return
+
+        text = "".join(input_lines).strip()
+        if text:
+            print(call_ollama_api(text, args.model))
+
+    elif args.case:
+        print(get_case_data(args.case))
+
+    elif args.auto:
+        print_welcome_banner(f"Auto-Pipeline (Case {args.auto})", args.model)
+        raw_case = get_case_data(args.auto)
+        print(call_ollama_api(raw_case, args.model))
+
+    elif args.pdf:
+        print_welcome_banner("PDF Processing", args.model)
+        raw_text = convert_pdf_to_text(args.pdf)
+        if raw_text.startswith("ERROR"):
+            print(raw_text)
+        else:
+            print(call_ollama_api(raw_text, args.model))
+    else:
+        parser.print_help()
+
+if __name__ == "__main__":
+    main()
